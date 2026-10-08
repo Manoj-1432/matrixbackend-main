@@ -12,7 +12,7 @@ class PublicReviewsController extends Controller
 {
     use ApiResponse;
 
-    private const PLACE_ID    = 'ChIJlXLWRoslv6gROprctmA7iOs';
+    private const PLACE_ID    = 'ChIJ323me3ZNd0gRiaHLpZgOo6c';
     private const CACHE_KEY   = 'google_place_reviews';
     private const CACHE_TTL   = 21600; // 6 hours
 
