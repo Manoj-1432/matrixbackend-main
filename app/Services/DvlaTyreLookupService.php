@@ -3,10 +3,36 @@
 namespace App\Services;
 
 use App\Models\ApiSetting;
+use Illuminate\Support\Facades\Cache;
+use Throwable;
 
 class DvlaTyreLookupService
 {
     private const DVLA_URL = 'https://driver-vehicle-licensing.api.gov.uk/vehicle-enquiry/v1/vehicles';
+
+    /** How long a full registration lookup (DVLA + tyre sizes) is reused. */
+    private const VRM_CACHE_DAYS = 7;
+
+    /** How long AI tyre sizes for a given make/model/year/engine are reused. */
+    private const SIZES_CACHE_DAYS = 90;
+
+    private function cacheGet(string $key): mixed
+    {
+        try {
+            return Cache::get($key);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    private function cachePut(string $key, mixed $value, int $days): void
+    {
+        try {
+            Cache::put($key, $value, now()->addDays($days));
+        } catch (Throwable) {
+            // Caching is only a speed-up; never fail a lookup because of it.
+        }
+    }
 
     /**
      * @return array{
@@ -58,6 +84,34 @@ class DvlaTyreLookupService
             ];
         }
 
+        $vrmCacheKey = 'vrm-lookup:v1:'.$vrm;
+        $cached = $this->cacheGet($vrmCacheKey);
+        if (is_array($cached) && ($cached['dvla_success'] ?? false) === true) {
+            return $cached;
+        }
+
+        $result = $this->lookupByVrmUncached($dvlaSetting, $vrm);
+
+        // Only reuse complete answers; errors and missing sizes are retried next time.
+        if ($result['dvla_success'] && is_array($result['tyre'])) {
+            $this->cachePut($vrmCacheKey, $result, self::VRM_CACHE_DAYS);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @return array{
+     *     dvla_success: bool,
+     *     dvla_http_code: int,
+     *     dvla_error: string|null,
+     *     vehicle: array<string, mixed>|null,
+     *     tyre: array<string, mixed>|null,
+     *     tyre_error: array<string, mixed>|null
+     * }
+     */
+    private function lookupByVrmUncached(ApiSetting $dvlaSetting, string $vrm): array
+    {
         $dvlaKey = $dvlaSetting->value;
         $dvlaResult = $this->callDvla($dvlaKey, $vrm);
 
@@ -66,7 +120,7 @@ class DvlaTyreLookupService
                 'dvla_success' => false,
                 'dvla_http_code' => $dvlaResult['http_code'],
                 'dvla_error' => $dvlaResult['error'],
-                'vehicle' => is_array($dvlaResult['body']) ? $dvlaResult['body'] : null,
+                'vehicle' => is_array($dvlaResult['body'] ?? null) ? $dvlaResult['body'] : null,
                 'tyre' => null,
                 'tyre_error' => null,
             ];
@@ -104,11 +158,23 @@ class DvlaTyreLookupService
         $vehicle['fuelType']       = $fuelType;
 
         if ($openaiKey !== '') {
-            $tyreCall = $this->callOpenAiForTyres($openaiKey, $vehicle);
-            if ($tyreCall['ok']) {
-                $tyre = $tyreCall['data'];
+            // Cars with the same make, model, year, engine and fuel share tyre sizes,
+            // so only ask the AI once per combination.
+            $sizesCacheKey = 'tyre-sizes:v1:'.md5(strtolower(implode('|', [$make, $model, $year, $engineCc, $fuelType])));
+            $cachedSizes = $this->cacheGet($sizesCacheKey);
+
+            if (is_array($cachedSizes) && ! empty($cachedSizes['likely_sizes'])) {
+                $tyre = $cachedSizes;
             } else {
-                $tyreError = $tyreCall;
+                $tyreCall = $this->callOpenAiForTyres($openaiKey, $vehicle);
+                if ($tyreCall['ok']) {
+                    $tyre = $tyreCall['data'];
+                    if (! empty($tyre['likely_sizes'])) {
+                        $this->cachePut($sizesCacheKey, $tyre, self::SIZES_CACHE_DAYS);
+                    }
+                } else {
+                    $tyreError = $tyreCall;
+                }
             }
         }
 
@@ -386,6 +452,9 @@ class DvlaTyreLookupService
                 ['role' => 'user', 'content' => $prompt],
             ],
             'temperature' => 0.1,
+            // Short, strict JSON answer: the reply is ~60 tokens, so cap it and skip markdown.
+            'response_format' => ['type' => 'json_object'],
+            'max_tokens' => 200,
         ];
 
         $ch = curl_init('https://api.openai.com/v1/chat/completions');
