@@ -13,8 +13,12 @@ return new class extends Migration
         }
 
         // Clear any values that were encrypted with a lost APP_KEY so they don't
-        // cause DecryptException when read as plain text.
-        DB::table('api_settings')->update(['value' => null]);
+        // cause DecryptException when read as plain text. Only values that look
+        // like Laravel-encrypted payloads (base64 JSON starting "eyJpdiI6") are
+        // cleared — plain API keys entered since are never touched.
+        DB::table('api_settings')
+            ->where('value', 'like', 'eyJpdiI6%')
+            ->update(['value' => null]);
     }
 
     public function down(): void {}

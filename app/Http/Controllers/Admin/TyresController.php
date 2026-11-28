@@ -507,7 +507,7 @@ class TyresController extends Controller
         if (! $imageUrl) {
             return;
         }
-        $r2Base = rtrim(env('R2_PUBLIC_URL', ''), '/');
+        $r2Base = rtrim((string) config('filesystems.disks.r2.url', ''), '/');
         if ($r2Base && str_starts_with($imageUrl, $r2Base)) {
             $path = ltrim(str_replace($r2Base, '', $imageUrl), '/');
             Storage::disk('r2')->delete($path);
@@ -531,9 +531,9 @@ class TyresController extends Controller
         $filename = 'tyre-images/' . uniqid('tyre_', true) . '.' . $file->getClientOriginalExtension();
 
         // Use R2 when configured, otherwise fall back to local public folder
-        if (env('R2_ACCESS_KEY_ID') && env('R2_BUCKET')) {
+        if (config('filesystems.disks.r2.key') && config('filesystems.disks.r2.bucket')) {
             Storage::disk('r2')->put($filename, file_get_contents($file->getRealPath()), 'public');
-            $publicUrl = rtrim(env('R2_PUBLIC_URL', ''), '/');
+            $publicUrl = rtrim((string) config('filesystems.disks.r2.url', ''), '/');
             return $publicUrl . '/' . $filename;
         }
 
