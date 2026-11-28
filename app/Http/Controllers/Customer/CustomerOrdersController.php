@@ -31,7 +31,7 @@ class CustomerOrdersController extends Controller
 
         $query = Order::query()
             ->where('user_id', $user->id)
-            ->with(['slot'])
+            ->with(['slot', 'items'])
             ->orderByDesc('created_at');
 
         if ($filter === 'paid') {
@@ -54,7 +54,7 @@ class CustomerOrdersController extends Controller
             return $this->jsonError('Order not found.', null, 404);
         }
 
-        $order->loadMissing(['slot']);
+        $order->loadMissing(['slot', 'items']);
 
         return $this->jsonSuccess(['order' => $this->orderPayload($order)]);
     }
@@ -84,6 +84,7 @@ class CustomerOrdersController extends Controller
             'tyre_model' => $order->tyre_model,
             'tyre_size' => $order->tyre_size,
             'tyre_quantity' => $order->tyre_quantity,
+            'items' => $order->tyreLines(),
             'customer_comment' => $order->customer_comment,
             'created_at' => $order->created_at?->toIso8601String(),
             'updated_at' => $order->updated_at?->toIso8601String(),

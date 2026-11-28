@@ -111,21 +111,25 @@ class OrderConfirmationEmailService
             $vatPercentage = isset($breakdown['vat_percentage']) ? (float) $breakdown['vat_percentage'] : 0.0;
             $total = isset($breakdown['total']) ? (float) $breakdown['total'] : $orderAmount;
 
+            // One invoice row per tyre type
             $lines = [];
-            $tyreDescription = trim(implode(' ', array_filter([
-                $order->tyre_brand,
-                $order->tyre_model,
-                $order->tyre_size ? "({$order->tyre_size})" : null,
-            ])));
-            if ($tyreDescription === '') {
-                $tyreDescription = $order->service_type ?: 'Tyre fitting service';
+            foreach ($order->tyreLines() as $tyreLine) {
+                $lineTotal = $tyreLine['line_total'] ?? $tyreSubtotal;
+                $lines[] = [
+                    'description' => $tyreLine['label'] !== '' ? $tyreLine['label'] : ($order->service_type ?: 'Tyre fitting service'),
+                    'qty' => $tyreLine['quantity'],
+                    'unit_price' => $tyreLine['unit_price'] ?? round($lineTotal / max(1, $tyreLine['quantity']), 2),
+                    'subtotal' => $lineTotal,
+                ];
             }
-            $lines[] = [
-                'description' => $tyreDescription,
-                'qty' => $quantity,
-                'unit_price' => $unitPrice,
-                'subtotal' => $tyreSubtotal,
-            ];
+            if ($lines === []) {
+                $lines[] = [
+                    'description' => $order->service_type ?: 'Tyre fitting service',
+                    'qty' => $quantity,
+                    'unit_price' => $unitPrice,
+                    'subtotal' => $tyreSubtotal,
+                ];
+            }
             if ($platformFee > 0) {
                 $lines[] = [
                     'description' => 'Platform fee',

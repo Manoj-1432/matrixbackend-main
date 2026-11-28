@@ -156,10 +156,12 @@
           <span class="row-label">Service</span>
           <span class="row-value">{{ $order->service_type }}</span>
         </div>
+        @foreach($order->tyreLines() as $line)
         <div class="row">
           <span class="row-label">Tyre</span>
-          <span class="row-value">{{ $order->tyre_brand }} {{ $order->tyre_model }}<br><small style="color:#9ca3af;font-weight:400">{{ $order->tyre_size }} &times; {{ $order->tyre_quantity }}</small></span>
+          <span class="row-value">{{ trim(($line['tyre_brand'] ?? '').' '.($line['tyre_model'] ?? '')) }}<br><small style="color:#9ca3af;font-weight:400">{{ $line['tyre_size'] }} &times; {{ $line['quantity'] }}</small></span>
         </div>
+        @endforeach
         @if(!empty($order->vehicle_registration))
         <div class="row">
           <span class="row-label">Vehicle</span>

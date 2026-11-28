@@ -226,6 +226,7 @@ class CheckoutController extends Controller
                 'tyre_model'           => $order->tyre_model,
                 'tyre_size'            => $order->tyre_size,
                 'tyre_quantity'        => $order->tyre_quantity,
+                'items'                => $order->tyreLines(),
                 'fitting_date'         => $order->fitting_date?->format('Y-m-d'),
                 'vehicle_registration' => $order->vehicle_registration,
                 'customer_name'        => $order->user?->name,
@@ -313,11 +314,16 @@ class CheckoutController extends Controller
             'vehicle_model' => 'nullable|string|max:100',
             'vehicle_year' => 'nullable|integer|min:1990|max:'.((int) date('Y') + 1),
 
-            'tyre_id' => 'required|integer',
+            // Several tyre types per booking: items = [{tyre_id, quantity}, ...].
+            // A single tyre_id + tyre_quantity is still accepted (older pages).
+            'items' => 'nullable|array|min:1|max:10',
+            'items.*.tyre_id' => 'required|integer',
+            'items.*.quantity' => 'required|integer|min:1|max:20',
+            'tyre_id' => 'required_without:items|nullable|integer',
             'tyre_brand' => 'nullable|string',
             'tyre_model' => 'nullable|string',
             'tyre_size' => 'nullable|string',
-            'tyre_quantity' => 'required|integer|min:1|max:20',
+            'tyre_quantity' => 'required_without:items|nullable|integer|min:1|max:20',
             'tyre_price' => 'nullable|numeric|min:0',
             'tyre_unit_price' => 'nullable|numeric|min:0',
             'include_tpms' => ['sometimes', 'boolean'],
@@ -339,18 +345,41 @@ class CheckoutController extends Controller
 
         // Price and tyre details always come from our own database, never from the
         // browser — the price in the web address can be edited by the customer.
-        $tyre = Tyre::query()->with(['brand', 'size'])->find((int) $data['tyre_id']);
-        if (! $tyre || ! $tyre->status || (float) $tyre->price <= 0) {
-            return $this->jsonError('This tyre is no longer available. Please choose your tyres again.', null, 422, [
-                'tyre_id' => ['This tyre is no longer available.'],
-            ]);
+        $requested = [];
+        foreach ($data['items'] ?? [['tyre_id' => $data['tyre_id'], 'quantity' => $data['tyre_quantity']]] as $item) {
+            $id = (int) $item['tyre_id'];
+            $requested[$id] = min(20, ($requested[$id] ?? 0) + (int) $item['quantity']); // merge repeats
         }
 
-        $unitPrice = round((float) $tyre->price, 2);
-        $data['tyre_brand'] = $tyre->brand?->name ?? (string) ($data['tyre_brand'] ?? '');
-        $data['tyre_model'] = (string) $tyre->model;
-        $data['tyre_size'] = $tyre->size?->label ?? (string) ($data['tyre_size'] ?? '');
-        $quantity = (int) $data['tyre_quantity'];
+        $tyres = Tyre::query()->with(['brand', 'size'])->whereIn('id', array_keys($requested))->get()->keyBy('id');
+        $lines = [];
+        foreach ($requested as $id => $qty) {
+            $tyre = $tyres->get($id);
+            if (! $tyre || ! $tyre->status || (float) $tyre->price <= 0) {
+                return $this->jsonError('This tyre is no longer available. Please choose your tyres again.', null, 422, [
+                    'tyre_id' => ['This tyre is no longer available.'],
+                ]);
+            }
+            $unit = round((float) $tyre->price, 2);
+            $lines[] = [
+                'tyre_id' => $tyre->id,
+                'tyre_brand' => $tyre->brand?->name,
+                'tyre_model' => (string) $tyre->model,
+                'tyre_size' => $tyre->size?->label,
+                'quantity' => $qty,
+                'unit_price' => $unit,
+                'line_total' => round($unit * $qty, 2),
+            ];
+        }
+
+        // The order's own single-tyre fields keep the first tyre (older screens use
+        // them); tyre_quantity is the total number of tyres across all lines.
+        $first = $lines[0];
+        $data['tyre_brand'] = $first['tyre_brand'] ?? '';
+        $data['tyre_model'] = $first['tyre_model'];
+        $data['tyre_size'] = $first['tyre_size'] ?? '';
+        $unitPrice = $first['unit_price'];
+        $quantity = array_sum(array_column($lines, 'quantity'));
         $includeTpms = $request->boolean('include_tpms');
         [
             $vatEnabled,
@@ -378,7 +407,7 @@ class CheckoutController extends Controller
         $deliveryDistanceMiles = (float) $deliveryQuote['distance_miles'];
         $deliveryOutOfRange = (bool) $deliveryQuote['out_of_range'];
 
-        $subtotal = round($unitPrice * $quantity, 2);
+        $subtotal = round(array_sum(array_column($lines, 'line_total')), 2);
         $appliedPlatformFee = $platformFeeEnabled ? $platformFee : 0.0;
         $appliedTpmsCharge = ($tpmsChargeEnabled && $includeTpms) ? $tpmsCharge : 0.0;
         $taxBase = round($subtotal + $appliedPlatformFee + $appliedTpmsCharge + $deliveryCharge, 2);
@@ -456,7 +485,13 @@ $slotTakenByPaidOrder = Order::query()
             ]);
 
             // 2. Create Order
-            $serviceType = "Tyre Fitting: {$data['tyre_brand']} {$data['tyre_model']} ({$data['tyre_size']})";
+            $serviceType = count($lines) === 1
+                ? "Tyre Fitting: {$data['tyre_brand']} {$data['tyre_model']} ({$data['tyre_size']})"
+                : 'Tyre Fitting: '.implode(', ', array_map(
+                    fn ($l) => Order::tyreLabel($l['tyre_brand'], $l['tyre_model'], $l['tyre_size']).' x'.$l['quantity'],
+                    $lines,
+                ));
+            $serviceType = Str::limit($serviceType, 250, '…');
 
             $fittingAddressBlock = "Fitting address:\n{$data['address']}\n{$data['city']}\n{$data['postcode']}";
             $commentBlock = $customerComment !== null
@@ -489,6 +524,11 @@ $slotTakenByPaidOrder = Order::query()
                 'notes' => "{$commentBlock}{$fittingAddressBlock}\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
             ]);
 
+            // One row per tyre type
+            foreach ($lines as $line) {
+                $order->items()->create($line);
+            }
+
             // Store vehicle_year separately — column added via migration, gracefully skipped if not yet present
             if (isset($data['vehicle_year']) && $data['vehicle_year']) {
                 try {
@@ -515,6 +555,7 @@ $slotTakenByPaidOrder = Order::query()
                 } catch (\Throwable) {}
             }
 
+            $order->load('items');
             $this->whatsApp->notifyNewOrder($order);
 
             return $this->jsonSuccess([
@@ -523,6 +564,7 @@ $slotTakenByPaidOrder = Order::query()
                     'currency' => $currency,
                     'unit_price' => $unitPrice,
                     'quantity' => $quantity,
+                    'items' => $lines,
                     'subtotal' => $subtotal,
                     'platform_fee_enabled' => $platformFeeEnabled,
                     'platform_fee' => $appliedPlatformFee,

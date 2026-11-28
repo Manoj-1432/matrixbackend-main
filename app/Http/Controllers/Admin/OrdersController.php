@@ -21,7 +21,7 @@ class OrdersController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $query = Order::with(['user:id,name,email,phone,address,city,postcode', 'slot'])
+        $query = Order::with(['user:id,name,email,phone,address,city,postcode', 'slot', 'items'])
             ->orderBy('created_at', 'desc');
 
         // Search by customer name / vehicle registration
@@ -34,6 +34,11 @@ class OrdersController extends Controller
                   ->orWhere('tyre_model', 'like', "%{$search}%")
                   ->orWhere('tyre_size', 'like', "%{$search}%")
                   ->orWhere('service_type', 'like', "%{$search}%")
+                  ->orWhereHas('items', function ($q2) use ($search) {
+                      $q2->where('tyre_brand', 'like', "%{$search}%")
+                         ->orWhere('tyre_model', 'like', "%{$search}%")
+                         ->orWhere('tyre_size', 'like', "%{$search}%");
+                  })
                   ->orWhereHas('user', function ($q2) use ($search) {
                       $q2->where('name', 'like', "%{$search}%")
                          ->orWhere('email', 'like', "%{$search}%");
@@ -169,9 +174,48 @@ class OrdersController extends Controller
      */
     public function show(int $id): JsonResponse
     {
-        $order = Order::with(['user:id,name,email,phone', 'slot'])->findOrFail($id);
+        $order = Order::with(['user:id,name,email,phone', 'slot', 'items'])->findOrFail($id);
 
-        return response()->json(['data' => $order]);
+        return response()->json(['data' => $this->withTyreLines($order)]);
+    }
+
+    /**
+     * Order as an array with `items` = every tyre in the order (also works
+     * for older single-tyre orders that have no item rows).
+     *
+     * @return array<string, mixed>
+     */
+    private function withTyreLines(Order $order): array
+    {
+        $data = $order->toArray();
+        $data['items'] = $order->tyreLines();
+
+        return $data;
+    }
+
+    /**
+     * When an admin edits the tyre fields of a one-tyre order, keep its item row
+     * in step. Orders with several tyre types are left as booked.
+     */
+    private function syncSingleItem(Order $order, array $validated): void
+    {
+        $tyreKeys = ['tyre_brand', 'tyre_model', 'tyre_size', 'tyre_quantity'];
+        if (! array_intersect($tyreKeys, array_keys($validated))) {
+            return;
+        }
+        $items = $order->items()->get();
+        if ($items->count() !== 1) {
+            return;
+        }
+        $item = $items->first();
+        $qty = max(1, (int) ($order->tyre_quantity ?? $item->quantity));
+        $item->update([
+            'tyre_brand' => $order->tyre_brand,
+            'tyre_model' => $order->tyre_model,
+            'tyre_size' => $order->tyre_size,
+            'quantity' => $qty,
+            'line_total' => round((float) $item->unit_price * $qty, 2),
+        ]);
     }
 
     /**
@@ -249,9 +293,10 @@ class OrdersController extends Controller
         }
 
         $order->update($validated);
-        $order->load(['user:id,name,email,phone', 'slot']);
+        $this->syncSingleItem($order, $validated);
+        $order->load(['user:id,name,email,phone', 'slot', 'items']);
 
-        return response()->json(['data' => $order]);
+        return response()->json(['data' => $this->withTyreLines($order)]);
     }
 
     /**
@@ -316,22 +361,25 @@ class OrdersController extends Controller
         $vatPercentage = isset($breakdown['vat_percentage']) ? (float) $breakdown['vat_percentage'] : 0.0;
         $total = isset($breakdown['total']) ? (float) $breakdown['total'] : $orderAmount;
 
-        // Build the line items rendered in the table.
+        // Build the line items rendered in the table — one row per tyre type.
         $lines = [];
-        $tyreDescription = trim(implode(' ', array_filter([
-            $order->tyre_brand,
-            $order->tyre_model,
-            $order->tyre_size ? "({$order->tyre_size})" : null,
-        ])));
-        if ($tyreDescription === '') {
-            $tyreDescription = $order->service_type ?: 'Tyre fitting service';
+        foreach ($order->tyreLines() as $tyreLine) {
+            $lineTotal = $tyreLine['line_total'] ?? $tyreSubtotal;
+            $lines[] = [
+                'description' => $tyreLine['label'] !== '' ? $tyreLine['label'] : ($order->service_type ?: 'Tyre fitting service'),
+                'qty' => $tyreLine['quantity'],
+                'unit_price' => $tyreLine['unit_price'] ?? round($lineTotal / max(1, $tyreLine['quantity']), 2),
+                'subtotal' => $lineTotal,
+            ];
         }
-        $lines[] = [
-            'description' => $tyreDescription,
-            'qty' => $quantity,
-            'unit_price' => $unitPrice,
-            'subtotal' => $tyreSubtotal,
-        ];
+        if ($lines === []) {
+            $lines[] = [
+                'description' => $order->service_type ?: 'Tyre fitting service',
+                'qty' => $quantity,
+                'unit_price' => $unitPrice,
+                'subtotal' => $tyreSubtotal,
+            ];
+        }
         if ($platformFee > 0) {
             $lines[] = [
                 'description' => 'Platform fee',

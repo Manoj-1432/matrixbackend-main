@@ -15,8 +15,11 @@ class WhatsAppNotificationService
         $ref        = $order->order_ref ?? 'ORD-'.str_pad((string) $order->id, 3, '0', STR_PAD_LEFT);
         $customer   = $order->user?->name ?? 'Guest';
         $phone      = $order->user?->phone ?? '—';
-        $tyre       = trim("{$order->tyre_brand} {$order->tyre_model} {$order->tyre_size}");
-        $qty        = $order->tyre_quantity ?? 1;
+        // One line per tyre type (orders can include different tyres)
+        $tyreLines  = array_map(
+            fn ($l) => "🛞 {$l['label']} × {$l['quantity']}",
+            $order->tyreLines(),
+        );
         $reg        = $order->vehicle_registration ?? '—';
         $amount     = '£'.number_format((float) $order->amount, 2);
         $date       = $order->fitting_date?->format('d M Y') ?? '—';
@@ -26,7 +29,7 @@ class WhatsAppNotificationService
             "🔔 *New Order — {$ref}*",
             "👤 {$customer} | 📞 {$phone}",
             "🚗 {$reg}",
-            "🛞 {$tyre} × {$qty}",
+            ...$tyreLines,
             "📅 {$date}" . ($slotTime ? " {$slotTime}" : ''),
             "💷 {$amount}",
         ]));
