@@ -15,6 +15,10 @@ class Tyre extends Model
         'tyre_type_id',
         'fuel_efficiency_id',
         'speed_rating_id',
+        'wet_grip',
+        'noise_db',
+        'load_index',
+        'run_flat',
         'price',
         'stock',
         'description',
@@ -25,6 +29,8 @@ class Tyre extends Model
     protected $casts = [
         'price' => 'decimal:2',
         'status' => 'boolean',
+        'noise_db' => 'integer',
+        'run_flat' => 'boolean',
     ];
 
     public function brand(): BelongsTo

@@ -71,6 +71,7 @@ class TyresController extends Controller
             'speed_rating_id' => isset($data['speed_rating_id']) ? (int) $data['speed_rating_id'] : null,
             'price' => (float) $data['price'],
             'stock' => (int) $data['stock'],
+            ...$this->extraFields($data),
             'description' => isset($data['description']) ? trim((string) $data['description']) : null,
             'status' => $status,
             'image_url' => $this->uploadImageIfPresent($request),
@@ -108,6 +109,12 @@ class TyresController extends Controller
         $tyre->speed_rating_id = isset($data['speed_rating_id']) ? (int) $data['speed_rating_id'] : null;
         $tyre->price = (float) $data['price'];
         $tyre->stock = (int) $data['stock'];
+        // Only change the extra details that were sent (older forms don't send them)
+        foreach ($this->extraFields($data) as $key => $value) {
+            if (array_key_exists($key, $data)) {
+                $tyre->{$key} = $value;
+            }
+        }
         $tyre->description = isset($data['description']) ? trim((string) $data['description']) : null;
         $tyre->status = $this->normalizeStatus($data['status'] ?? true);
 
@@ -193,6 +200,12 @@ class TyresController extends Controller
         return $this->jsonSuccess(['deleted' => count($ids)], 'Tyres deleted successfully.');
     }
 
+    /** Spreadsheet columns for template, export and import (last 4 are optional extras). */
+    private const IMPORT_HEADER = [
+        'brand', 'model', 'size', 'season', 'tyre_type', 'fuel_efficiency', 'speed_rating', 'price', 'stock', 'description', 'status',
+        'wet_grip', 'noise_db', 'load_index', 'run_flat',
+    ];
+
     public function template(Request $request): StreamedResponse|JsonResponse
     {
         $actor = $request->user();
@@ -201,8 +214,8 @@ class TyresController extends Controller
         }
 
         $rows = [
-            ['brand', 'model', 'size', 'season', 'tyre_type', 'fuel_efficiency', 'speed_rating', 'price', 'stock', 'description', 'status'],
-            ['Michelin', 'Pilot Sport 4S', '225/45 R17', 'Summer', 'Performance', 'A', 'Y', '145.00', '24', 'High performance road tyre', 'active'],
+            self::IMPORT_HEADER,
+            ['Michelin', 'Pilot Sport 4S', '225/45 R17', 'Summer', 'Performance', 'A', 'Y', '145.00', '24', 'High performance road tyre', 'active', 'A', '71', '94', 'no'],
         ];
 
         return $this->downloadSheet($rows, 'tyres-template');
@@ -220,7 +233,7 @@ class TyresController extends Controller
             ->orderByDesc('id')
             ->get();
 
-        $data = [['brand', 'model', 'size', 'season', 'tyre_type', 'fuel_efficiency', 'speed_rating', 'price', 'stock', 'description', 'status']];
+        $data = [self::IMPORT_HEADER];
         foreach ($rows as $row) {
             $data[] = [
                 $row->brand?->name ?? '',
@@ -234,6 +247,10 @@ class TyresController extends Controller
                 (string) $row->stock,
                 $row->description ?? '',
                 $row->status ? 'active' : 'inactive',
+                $row->wet_grip ?? '',
+                $row->noise_db !== null ? (string) $row->noise_db : '',
+                $row->load_index ?? '',
+                $row->run_flat ? 'yes' : 'no',
             ];
         }
 
@@ -259,10 +276,14 @@ class TyresController extends Controller
             return $this->jsonError('Uploaded file is empty.', null, 422);
         }
 
-        $header = array_map(fn ($v) => mb_strtolower(trim((string) $v)), $rows[0]);
-        $expected = ['brand', 'model', 'size', 'season', 'tyre_type', 'fuel_efficiency', 'speed_rating', 'price', 'stock', 'description', 'status'];
-        if ($header !== $expected) {
-            return $this->jsonError('Header must be: '.implode(',', $expected), null, 422);
+        $header = array_values(array_filter(
+            array_map(fn ($v) => mb_strtolower(trim((string) $v)), $rows[0]),
+            fn ($v) => $v !== '',
+        ));
+        // Older spreadsheets (first 11 columns only) are still accepted
+        $withExtras = $header === self::IMPORT_HEADER;
+        if (! $withExtras && $header !== array_slice(self::IMPORT_HEADER, 0, 11)) {
+            return $this->jsonError('Header must be: '.implode(',', self::IMPORT_HEADER), null, 422);
         }
 
         $brands = Brand::query()->get()->keyBy(fn (Brand $x) => mb_strtolower($x->name));
@@ -321,6 +342,16 @@ class TyresController extends Controller
                 'description' => $description !== '' ? $description : null,
                 'status' => $status,
             ];
+
+            if ($withExtras) {
+                $wet = strtoupper(trim((string) ($row[11] ?? '')));
+                $noise = trim((string) ($row[12] ?? ''));
+                $load = trim((string) ($row[13] ?? ''));
+                $payload['wet_grip'] = preg_match('/^[A-G]$/', $wet) ? $wet : null;
+                $payload['noise_db'] = ctype_digit($noise) && (int) $noise >= 40 && (int) $noise <= 99 ? (int) $noise : null;
+                $payload['load_index'] = preg_match('/^\d{2,3}(\/\d{2,3})?$/', $load) ? $load : null;
+                $payload['run_flat'] = $this->toBool($row[14] ?? false);
+            }
 
             if ($existing) {
                 $existing->update($payload);
@@ -416,12 +447,42 @@ class TyresController extends Controller
             'speed_rating_id' => ['nullable', 'integer', 'min:1', 'exists:speed_ratings,id'],
             'price' => ['required', 'numeric', 'gt:0'],
             'stock' => ['required', 'integer', 'min:0'],
+            // EU label + extra details (all optional)
+            'wet_grip' => ['nullable', 'string', Rule::in(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'a', 'b', 'c', 'd', 'e', 'f', 'g'])],
+            'noise_db' => ['nullable', 'integer', 'min:40', 'max:99'],
+            'load_index' => ['nullable', 'string', 'max:10', 'regex:/^\d{2,3}(\/\d{2,3})?$/'],
+            'run_flat' => ['nullable', Rule::in([true, false, 1, 0, '1', '0', 'true', 'false', 'yes', 'no'])],
             'description' => ['nullable', 'string', 'max:4000'],
             'status' => $statusRule,
             'image' => [$isUpdate ? 'nullable' : 'sometimes', 'file', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
         ];
 
         return Validator::make(array_merge($request->all(), $request->allFiles()), $commonRules);
+    }
+
+    /**
+     * Wet grip, noise, load index and run-flat from validated input, cleaned up.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array{wet_grip: string|null, noise_db: int|null, load_index: string|null, run_flat: bool}
+     */
+    private function extraFields(array $data): array
+    {
+        $wet = strtoupper(trim((string) ($data['wet_grip'] ?? '')));
+        $noise = $data['noise_db'] ?? null;
+        $load = trim((string) ($data['load_index'] ?? ''));
+
+        return [
+            'wet_grip' => $wet !== '' ? $wet : null,
+            'noise_db' => $noise !== null && $noise !== '' ? (int) $noise : null,
+            'load_index' => $load !== '' ? $load : null,
+            'run_flat' => $this->toBool($data['run_flat'] ?? false),
+        ];
+    }
+
+    private function toBool(mixed $value): bool
+    {
+        return in_array(is_string($value) ? strtolower(trim($value)) : $value, [true, 1, '1', 'true', 'yes', 'y'], true);
     }
 
     private function normalizeStatus(mixed $status): bool
@@ -633,6 +694,10 @@ class TyresController extends Controller
             'fuel_efficiency_rating' => $tyre->fuelEfficiency?->rating,
             'speed_rating_id' => $tyre->speed_rating_id,
             'speed_rating' => $tyre->speedRating?->rating,
+            'wet_grip' => $tyre->wet_grip,
+            'noise_db' => $tyre->noise_db,
+            'load_index' => $tyre->load_index,
+            'run_flat' => (bool) $tyre->run_flat,
             'price' => (float) $tyre->price,
             'stock' => (int) $tyre->stock,
             'description' => $tyre->description,
