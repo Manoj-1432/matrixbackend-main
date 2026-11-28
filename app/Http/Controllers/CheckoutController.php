@@ -9,6 +9,7 @@ use App\Models\Order;
 use App\Models\Role;
 use App\Models\Setting;
 use App\Models\Slot;
+use App\Models\Tyre;
 use App\Models\User;
 use App\Services\DeliveryChargeService;
 use App\Services\OrderConfirmationEmailService;
@@ -312,10 +313,11 @@ class CheckoutController extends Controller
             'vehicle_model' => 'nullable|string|max:100',
             'vehicle_year' => 'nullable|integer|min:1990|max:'.((int) date('Y') + 1),
 
-            'tyre_brand' => 'required|string',
-            'tyre_model' => 'required|string',
-            'tyre_size' => 'required|string',
-            'tyre_quantity' => 'required|integer|min:1',
+            'tyre_id' => 'required|integer',
+            'tyre_brand' => 'nullable|string',
+            'tyre_model' => 'nullable|string',
+            'tyre_size' => 'nullable|string',
+            'tyre_quantity' => 'required|integer|min:1|max:20',
             'tyre_price' => 'nullable|numeric|min:0',
             'tyre_unit_price' => 'nullable|numeric|min:0',
             'include_tpms' => ['sometimes', 'boolean'],
@@ -335,14 +337,19 @@ class CheckoutController extends Controller
         $customerComment = trim((string) ($data['customer_comment'] ?? ''));
         $customerComment = $customerComment !== '' ? $customerComment : null;
 
-        $rawUnitPrice = $data['tyre_unit_price'] ?? $data['tyre_price'] ?? null;
-        if ($rawUnitPrice === null) {
-            return $this->jsonError('Validation failed.', null, 422, [
-                'tyre_unit_price' => ['The tyre unit price field is required.'],
+        // Price and tyre details always come from our own database, never from the
+        // browser — the price in the web address can be edited by the customer.
+        $tyre = Tyre::query()->with(['brand', 'size'])->find((int) $data['tyre_id']);
+        if (! $tyre || ! $tyre->status || (float) $tyre->price <= 0) {
+            return $this->jsonError('This tyre is no longer available. Please choose your tyres again.', null, 422, [
+                'tyre_id' => ['This tyre is no longer available.'],
             ]);
         }
 
-        $unitPrice = round((float) $rawUnitPrice, 2);
+        $unitPrice = round((float) $tyre->price, 2);
+        $data['tyre_brand'] = $tyre->brand?->name ?? (string) ($data['tyre_brand'] ?? '');
+        $data['tyre_model'] = (string) $tyre->model;
+        $data['tyre_size'] = $tyre->size?->label ?? (string) ($data['tyre_size'] ?? '');
         $quantity = (int) $data['tyre_quantity'];
         $includeTpms = $request->boolean('include_tpms');
         [
