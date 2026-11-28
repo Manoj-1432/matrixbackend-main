@@ -524,9 +524,12 @@ $slotTakenByPaidOrder = Order::query()
                 'notes' => "{$commentBlock}{$fittingAddressBlock}\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
             ]);
 
-            // One row per tyre type
-            foreach ($lines as $line) {
-                $order->items()->create($line);
+            // One row per tyre type (skipped if the order_items table isn't there yet —
+            // the first tyre and total quantity are on the order itself)
+            if (Order::hasItemsTable()) {
+                foreach ($lines as $line) {
+                    $order->items()->create($line);
+                }
             }
 
             // Store vehicle_year separately — column added via migration, gracefully skipped if not yet present
@@ -555,7 +558,9 @@ $slotTakenByPaidOrder = Order::query()
                 } catch (\Throwable) {}
             }
 
-            $order->load('items');
+            if (Order::hasItemsTable()) {
+                $order->load('items');
+            }
             $this->whatsApp->notifyNewOrder($order);
 
             return $this->jsonSuccess([

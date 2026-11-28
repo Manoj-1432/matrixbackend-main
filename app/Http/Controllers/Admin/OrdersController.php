@@ -21,7 +21,7 @@ class OrdersController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $query = Order::with(['user:id,name,email,phone,address,city,postcode', 'slot', 'items'])
+        $query = Order::with(Order::withItemsIfAvailable(['user:id,name,email,phone,address,city,postcode', 'slot']))
             ->orderBy('created_at', 'desc');
 
         // Search by customer name / vehicle registration
@@ -34,11 +34,11 @@ class OrdersController extends Controller
                   ->orWhere('tyre_model', 'like', "%{$search}%")
                   ->orWhere('tyre_size', 'like', "%{$search}%")
                   ->orWhere('service_type', 'like', "%{$search}%")
-                  ->orWhereHas('items', function ($q2) use ($search) {
+                  ->when(Order::hasItemsTable(), fn ($q1) => $q1->orWhereHas('items', function ($q2) use ($search) {
                       $q2->where('tyre_brand', 'like', "%{$search}%")
                          ->orWhere('tyre_model', 'like', "%{$search}%")
                          ->orWhere('tyre_size', 'like', "%{$search}%");
-                  })
+                  }))
                   ->orWhereHas('user', function ($q2) use ($search) {
                       $q2->where('name', 'like', "%{$search}%")
                          ->orWhere('email', 'like', "%{$search}%");
@@ -174,7 +174,7 @@ class OrdersController extends Controller
      */
     public function show(int $id): JsonResponse
     {
-        $order = Order::with(['user:id,name,email,phone', 'slot', 'items'])->findOrFail($id);
+        $order = Order::with(Order::withItemsIfAvailable(['user:id,name,email,phone', 'slot']))->findOrFail($id);
 
         return response()->json(['data' => $this->withTyreLines($order)]);
     }
@@ -200,7 +200,7 @@ class OrdersController extends Controller
     private function syncSingleItem(Order $order, array $validated): void
     {
         $tyreKeys = ['tyre_brand', 'tyre_model', 'tyre_size', 'tyre_quantity'];
-        if (! array_intersect($tyreKeys, array_keys($validated))) {
+        if (! Order::hasItemsTable() || ! array_intersect($tyreKeys, array_keys($validated))) {
             return;
         }
         $items = $order->items()->get();
@@ -294,7 +294,7 @@ class OrdersController extends Controller
 
         $order->update($validated);
         $this->syncSingleItem($order, $validated);
-        $order->load(['user:id,name,email,phone', 'slot', 'items']);
+        $order->load(Order::withItemsIfAvailable(['user:id,name,email,phone', 'slot']));
 
         return response()->json(['data' => $this->withTyreLines($order)]);
     }

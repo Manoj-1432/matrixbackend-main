@@ -68,6 +68,23 @@ class Order extends Model
         return $this->hasMany(OrderItem::class);
     }
 
+    private static ?bool $itemsTableExists = null;
+
+    /**
+     * Whether the order_items table exists. If the database update that adds it
+     * hasn't run yet, orders keep working with the single tyre on the order.
+     */
+    public static function hasItemsTable(): bool
+    {
+        return self::$itemsTableExists ??= \Illuminate\Support\Facades\Schema::hasTable('order_items');
+    }
+
+    /** Relations to eager-load for listing orders (skips items if the table is missing). */
+    public static function withItemsIfAvailable(array $relations): array
+    {
+        return self::hasItemsTable() ? [...$relations, 'items'] : $relations;
+    }
+
     /**
      * The tyres in this order, one entry per tyre type. Orders made before
      * multi-tyre support have no item rows, so they're built from the single
@@ -77,7 +94,11 @@ class Order extends Model
      */
     public function tyreLines(): array
     {
-        $items = $this->relationLoaded('items') ? $this->items : $this->items()->orderBy('id')->get();
+        $items = match (true) {
+            $this->relationLoaded('items') => $this->items,
+            self::hasItemsTable() => $this->items()->orderBy('id')->get(),
+            default => collect(),
+        };
 
         if ($items->isNotEmpty()) {
             return $items->map(fn (OrderItem $i) => [

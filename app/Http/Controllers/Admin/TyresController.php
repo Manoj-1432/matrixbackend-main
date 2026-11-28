@@ -343,7 +343,7 @@ class TyresController extends Controller
                 'status' => $status,
             ];
 
-            if ($withExtras) {
+            if ($withExtras && Tyre::hasExtraColumns()) {
                 $wet = strtoupper(trim((string) ($row[11] ?? '')));
                 $noise = trim((string) ($row[12] ?? ''));
                 $load = trim((string) ($row[13] ?? ''));
@@ -464,10 +464,14 @@ class TyresController extends Controller
      * Wet grip, noise, load index and run-flat from validated input, cleaned up.
      *
      * @param  array<string, mixed>  $data
-     * @return array{wet_grip: string|null, noise_db: int|null, load_index: string|null, run_flat: bool}
+     * @return array{wet_grip: string|null, noise_db: int|null, load_index: string|null, run_flat: bool}|array{}
      */
     private function extraFields(array $data): array
     {
+        if (! Tyre::hasExtraColumns()) {
+            return []; // columns not added to this database yet — save without them
+        }
+
         $wet = strtoupper(trim((string) ($data['wet_grip'] ?? '')));
         $noise = $data['noise_db'] ?? null;
         $load = trim((string) ($data['load_index'] ?? ''));

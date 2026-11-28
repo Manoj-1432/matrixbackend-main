@@ -31,7 +31,7 @@ class CustomerOrdersController extends Controller
 
         $query = Order::query()
             ->where('user_id', $user->id)
-            ->with(['slot', 'items'])
+            ->with(Order::withItemsIfAvailable(['slot']))
             ->orderByDesc('created_at');
 
         if ($filter === 'paid') {
@@ -54,7 +54,7 @@ class CustomerOrdersController extends Controller
             return $this->jsonError('Order not found.', null, 404);
         }
 
-        $order->loadMissing(['slot', 'items']);
+        $order->loadMissing(Order::withItemsIfAvailable(['slot']));
 
         return $this->jsonSuccess(['order' => $this->orderPayload($order)]);
     }
