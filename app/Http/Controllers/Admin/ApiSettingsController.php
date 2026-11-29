@@ -31,6 +31,13 @@ class ApiSettingsController extends Controller
             'is_enabled' => true,
         ],
         [
+            'key_name' => 'postcode_lookup',
+            'label' => 'Postcode Lookup (Ideal Postcodes)',
+            'description' => 'Checkout "Find address": customers enter a postcode and pick their house from the list. Paste your Ideal Postcodes API key and switch on.',
+            'icon_type' => 'maps',
+            'is_enabled' => false,
+        ],
+        [
             'key_name' => 'openai',
             'label' => 'Workatmo Tyre Api',
             'description' => 'Tyre recommendations and related intelligence via the Workatmo tyre API.',

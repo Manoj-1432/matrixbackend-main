@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Admin\HealthController;
 use App\Http\Controllers\CheckoutController;
+use App\Http\Controllers\PostcodeLookupController;
 use App\Http\Controllers\PublicBrandController;
 use App\Http\Controllers\PublicTyreController;
 use App\Http\Controllers\PublicSettingsController;
@@ -66,6 +67,8 @@ Route::get('/public/slots/occupancy', [CheckoutController::class, 'getSlotOccupa
 Route::get('/public/checkout-config', [CheckoutController::class, 'checkoutConfig']);
 Route::post('/public/reverse-geocode', [CheckoutController::class, 'reverseGeocode']);
 Route::post('/public/delivery-quote', [CheckoutController::class, 'deliveryQuote']);
+// Checkout "Find address" (rate-limited: the address list service is paid per lookup)
+Route::get('/public/postcode-lookup/{postcode}', [PostcodeLookupController::class, 'lookup'])->middleware('throttle:20,1');
 Route::post('/public/checkout', [CheckoutController::class, 'processCheckout']);
 Route::get('/public/orders/{order}', [CheckoutController::class, 'showOrder'])->whereNumber('order');
 Route::get('/public/contact', [PublicSettingsController::class, 'contact']);
