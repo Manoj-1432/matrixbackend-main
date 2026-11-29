@@ -97,6 +97,8 @@ class CheckoutController extends Controller
             'currency' => $currency,
             'maps_location_enabled' => $mapsLocationEnabled,
             'min_fitting_date' => Carbon::tomorrow()->toDateString(),
+            // First date with a slot the customer can actually book (shown as "Fit from")
+            'next_fitting_date' => $this->nextAvailableFittingDate(),
         ]);
     }
 
@@ -239,6 +241,53 @@ class CheckoutController extends Controller
     /**
      * Get active slots.
      */
+    /**
+     * The first date (UK time) with a fitting slot that can be booked online,
+     * using the same rules as the booking calendar: from tomorrow, up to
+     * $daysAhead days, slot active on that weekday, starting at least 24 hours
+     * from now, and not already taken by a paid booking. Null if none.
+     */
+    private function nextAvailableFittingDate(int $daysAhead = 21): ?string
+    {
+        $tz = 'Europe/London';
+        $now = Carbon::now($tz);
+
+        $slotsByDay = Slot::query()
+            ->where('status', 'active')
+            ->orderBy('start_time')
+            ->get()
+            ->groupBy(fn (Slot $s) => strtolower((string) $s->day));
+        if ($slotsByDay->isEmpty()) {
+            return null;
+        }
+
+        $from = $now->copy()->addDay()->startOfDay();
+        $to = $from->copy()->addDays($daysAhead - 1);
+
+        $taken = Order::query()
+            ->blocksFittingSlot()
+            ->whereBetween('fitting_date', [$from->toDateString(), $to->toDateString()])
+            ->get(['slot_id', 'fitting_date'])
+            ->mapWithKeys(fn (Order $o) => [$o->slot_id.'_'.$o->fitting_date?->format('Y-m-d') => true]);
+
+        for ($day = $from->copy(); $day->lte($to); $day->addDay()) {
+            $date = $day->toDateString();
+            foreach ($slotsByDay->get(strtolower($day->format('l')), collect()) as $slot) {
+                $start = Carbon::parse("{$date} {$slot->start_time}", $tz);
+                if ($now->diffInSeconds($start, false) < 24 * 60 * 60) {
+                    continue; // too soon to book online
+                }
+                if (isset($taken["{$slot->id}_{$date}"])) {
+                    continue; // already booked
+                }
+
+                return $date;
+            }
+        }
+
+        return null;
+    }
+
     public function getSlots(): JsonResponse
     {
         $slots = Slot::query()
