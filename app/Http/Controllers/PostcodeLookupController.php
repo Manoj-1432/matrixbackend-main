@@ -146,7 +146,7 @@ class PostcodeLookupController extends Controller
      */
     private function postcodesIo(string $compact): array|false|null
     {
-        $cacheKey = 'postcode-town:v1:'.$compact;
+        $cacheKey = 'postcode-town:v2:'.$compact;
         $cached = Cache::get($cacheKey);
         if (is_array($cached)) {
             return $cached;
@@ -166,8 +166,13 @@ class PostcodeLookupController extends Controller
         }
 
         $result = (array) $response->json('result', []);
-        $town = $result['admin_district'] ?? $result['parish'] ?? null;
-        $info = ['town' => is_string($town) && $town !== '' ? $town : null];
+        $town = $result['admin_district'] ?? null;
+        // Council names like "Nuneaton and Bedworth" aren't a postal town — leave
+        // the town for the customer to type rather than fill in something odd.
+        if (! is_string($town) || $town === '' || str_contains(strtolower($town), ' and ')) {
+            $town = null;
+        }
+        $info = ['town' => $town];
         Cache::put($cacheKey, $info, now()->addDays(7));
 
         return $info;

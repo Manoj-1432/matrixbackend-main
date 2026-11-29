@@ -56,6 +56,16 @@ class PostcodeLookupTest extends TestCase
             ->assertJsonCount(0, 'data.addresses');
     }
 
+    public function test_combined_council_name_is_not_used_as_the_town(): void
+    {
+        Http::fake(['api.postcodes.io/*' => Http::response(['result' => ['admin_district' => 'Nuneaton and Bedworth']])]);
+
+        $this->getJson('/api/public/postcode-lookup/CV79EN')
+            ->assertOk()
+            ->assertJsonPath('data.postcode', 'CV7 9EN')
+            ->assertJsonPath('data.town', null);
+    }
+
     public function test_unknown_postcode_gives_a_clear_message(): void
     {
         Http::fake(['api.postcodes.io/*' => Http::response(['status' => 404, 'error' => 'Postcode not found'], 404)]);
