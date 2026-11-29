@@ -40,6 +40,7 @@ class Order extends Model
         'is_new_user',
         'new_user_password_encrypted',
         'confirmation_email_sent_at',
+        'battery_check',
     ];
 
     protected $casts = [
@@ -51,6 +52,7 @@ class Order extends Model
         'vehicle_year' => 'integer',
         'is_new_user' => 'boolean',
         'confirmation_email_sent_at' => 'datetime',
+        'battery_check' => 'boolean',
     ];
 
     public function user(): BelongsTo

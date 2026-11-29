@@ -30,6 +30,7 @@ class WhatsAppNotificationService
             "👤 {$customer} | 📞 {$phone}",
             "🚗 {$reg}",
             ...$tyreLines,
+            $order->battery_check ? '🔋 Free battery check requested' : null,
             "📅 {$date}" . ($slotTime ? " {$slotTime}" : ''),
             "💷 {$amount}",
         ]));

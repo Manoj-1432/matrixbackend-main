@@ -388,6 +388,14 @@ class OrdersController extends Controller
                 'subtotal' => $platformFee,
             ];
         }
+        if ($order->battery_check) {
+            $lines[] = [
+                'description' => 'Free battery check',
+                'qty' => 1,
+                'unit_price' => 0.0,
+                'subtotal' => 0.0,
+            ];
+        }
         if ($tpmsCharge > 0) {
             $lines[] = [
                 'description' => 'TPMS service',

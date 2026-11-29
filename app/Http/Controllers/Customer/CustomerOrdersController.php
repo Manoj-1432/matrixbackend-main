@@ -84,6 +84,7 @@ class CustomerOrdersController extends Controller
             'tyre_model' => $order->tyre_model,
             'tyre_size' => $order->tyre_size,
             'tyre_quantity' => $order->tyre_quantity,
+            'battery_check' => (bool) ($order->battery_check ?? false),
             'items' => $order->tyreLines(),
             'customer_comment' => $order->customer_comment,
             'created_at' => $order->created_at?->toIso8601String(),

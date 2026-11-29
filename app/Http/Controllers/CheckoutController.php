@@ -21,6 +21,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
@@ -99,6 +100,8 @@ class CheckoutController extends Controller
             'min_fitting_date' => Carbon::tomorrow()->toDateString(),
             // First date with a slot the customer can actually book (shown as "Fit from")
             'next_fitting_date' => $this->nextAvailableFittingDate(),
+            // Free battery check tick box at checkout (Admin → Settings on/off)
+            'battery_check_enabled' => $this->batteryCheckEnabled(),
         ]);
     }
 
@@ -229,6 +232,7 @@ class CheckoutController extends Controller
                 'tyre_size'            => $order->tyre_size,
                 'tyre_quantity'        => $order->tyre_quantity,
                 'items'                => $order->tyreLines(),
+                'battery_check'        => (bool) ($order->battery_check ?? false),
                 'fitting_date'         => $order->fitting_date?->format('Y-m-d'),
                 'vehicle_registration' => $order->vehicle_registration,
                 'customer_name'        => $order->user?->name,
@@ -241,6 +245,12 @@ class CheckoutController extends Controller
     /**
      * Get active slots.
      */
+    /** Whether the free battery check option is switched on in Admin → Settings. */
+    private function batteryCheckEnabled(): bool
+    {
+        return (string) Setting::query()->where('key', 'battery_check_enabled')->value('value') === '1';
+    }
+
     /**
      * The first date (UK time) with a fitting slot that can be booked online,
      * using the same rules as the booking calendar: from tomorrow, up to
@@ -376,6 +386,7 @@ class CheckoutController extends Controller
             'tyre_price' => 'nullable|numeric|min:0',
             'tyre_unit_price' => 'nullable|numeric|min:0',
             'include_tpms' => ['sometimes', 'boolean'],
+            'include_battery_check' => ['sometimes', 'boolean'],
         ]);
 
         if ($validator->fails()) {
@@ -430,6 +441,8 @@ class CheckoutController extends Controller
         $unitPrice = $first['unit_price'];
         $quantity = array_sum(array_column($lines, 'quantity'));
         $includeTpms = $request->boolean('include_tpms');
+        // Free battery check — only if it's switched on in settings
+        $batteryCheck = $request->boolean('include_battery_check') && $this->batteryCheckEnabled();
         [
             $vatEnabled,
             $vatPercentage,
@@ -570,7 +583,8 @@ $slotTakenByPaidOrder = Order::query()
                 'new_user_password_encrypted' => $isNewUser && $generatedPassword
                     ? Crypt::encryptString($generatedPassword)
                     : null,
-                'notes' => "{$commentBlock}{$fittingAddressBlock}\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
+                ...(Schema::hasColumn('orders', 'battery_check') ? ['battery_check' => $batteryCheck] : []),
+                'notes' => "{$commentBlock}{$fittingAddressBlock}\nFree battery check: ".($batteryCheck ? 'yes' : 'no')."\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
             ]);
 
             // One row per tyre type (skipped if the order_items table isn't there yet —
@@ -624,6 +638,7 @@ $slotTakenByPaidOrder = Order::query()
                     'platform_fee' => $appliedPlatformFee,
                     'tpms_charge_enabled' => $tpmsChargeEnabled,
                     'include_tpms' => $includeTpms,
+                    'battery_check' => $batteryCheck,
                     'tpms_charge' => $appliedTpmsCharge,
                     'delivery_distance_miles' => $deliveryDistanceMiles,
                     'delivery_charge' => $deliveryCharge,

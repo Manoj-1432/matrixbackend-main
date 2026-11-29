@@ -30,6 +30,7 @@ class SettingsController extends Controller
         'platform_fee_enabled',
         'tpms_charge',
         'tpms_charge_enabled',
+        'battery_check_enabled',
         'maintenance_mode',
         'maintenance_message',
         'timezone',
@@ -132,6 +133,7 @@ class SettingsController extends Controller
             'platform_fee_enabled' => ['nullable', 'boolean'],
             'tpms_charge'          => ['nullable', 'numeric', 'min:0'],
             'tpms_charge_enabled'  => ['nullable', 'boolean'],
+            'battery_check_enabled' => ['nullable', 'boolean'],
             'maintenance_mode'     => ['nullable', 'boolean'],
             'maintenance_message'  => ['nullable', 'string', 'max:1000'],
             'timezone'             => ['nullable', 'string', 'max:255'],
@@ -160,7 +162,7 @@ class SettingsController extends Controller
         }
 
         $booleanKeys = [
-            'vat_enabled', 'platform_fee_enabled', 'tpms_charge_enabled',
+            'vat_enabled', 'platform_fee_enabled', 'tpms_charge_enabled', 'battery_check_enabled',
             'maintenance_mode', 'online_payment', 'cash_on_delivery', 'smtp_enabled',
         ];
 

@@ -20,6 +20,9 @@
     @foreach($order->tyreLines() as $line)
         <li>Tyre: {{ $line['label'] }} x {{ $line['quantity'] }}</li>
     @endforeach
+    @if($order->battery_check)
+        <li>Free battery check: included</li>
+    @endif
     @if(!empty($order->vehicle_registration))
         <li>Vehicle Registration: {{ $order->vehicle_registration }}</li>
     @endif
