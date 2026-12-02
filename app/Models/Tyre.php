@@ -15,6 +15,10 @@ class Tyre extends Model
         'tyre_type_id',
         'fuel_efficiency_id',
         'speed_rating_id',
+        'wet_grip',
+        'noise_db',
+        'load_index',
+        'run_flat',
         'price',
         'stock',
         'description',
@@ -25,7 +29,20 @@ class Tyre extends Model
     protected $casts = [
         'price' => 'decimal:2',
         'status' => 'boolean',
+        'noise_db' => 'integer',
+        'run_flat' => 'boolean',
     ];
+
+    private static ?bool $extraColumnsExist = null;
+
+    /**
+     * Whether the wet grip / noise / load index / run-flat columns exist. If the
+     * database update that adds them hasn't run yet, tyres still save without them.
+     */
+    public static function hasExtraColumns(): bool
+    {
+        return self::$extraColumnsExist ??= \Illuminate\Support\Facades\Schema::hasColumn('tyres', 'wet_grip');
+    }
 
     public function brand(): BelongsTo
     {

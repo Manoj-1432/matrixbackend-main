@@ -22,7 +22,10 @@ RUN composer install --optimize-autoloader --no-dev --no-interaction --no-script
 
 EXPOSE 8080
 
-CMD php artisan config:cache || true && \
-    php artisan route:cache || true && \
-    php artisan migrate --force || true && \
+# Each step still lets the server start if it fails, but now says so clearly
+# in the deploy log (previously "|| true" hid migrate failures completely).
+CMD php artisan config:cache || echo "!!! STARTUP: config:cache FAILED" ; \
+    php artisan route:cache || echo "!!! STARTUP: route:cache FAILED" ; \
+    php artisan migrate --force || echo "!!! STARTUP: migrate FAILED - database updates NOT applied" ; \
+    mkdir -p public/tyre-images && \
     php -S 0.0.0.0:${PORT:-8080} -t public

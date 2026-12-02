@@ -52,7 +52,13 @@ return [
     |
     */
 
-    'url' => env('APP_URL', 'http://localhost'),
+    // Cleaned of stray spaces/quotes: a malformed APP_URL makes every artisan
+    // command (including `migrate` at start-up) fail with "Scheme is malformed".
+    'url' => (static function (): string {
+        $url = trim((string) env('APP_URL', 'http://localhost'), " \t\n\r\0\x0B\"'");
+
+        return preg_match('#^[a-z][a-z0-9+.\-]*://#i', $url) ? $url : 'http://localhost';
+    })(),
 
     /*
     |--------------------------------------------------------------------------

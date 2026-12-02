@@ -131,11 +131,16 @@ class DeliveryQuoteTest extends TestCase
             'vehicle_registration' => 'AB12CDE',
             'vehicle_make' => 'Ford',
             'vehicle_model' => 'Focus',
-            'tyre_brand' => 'Michelin',
-            'tyre_model' => 'Pilot',
-            'tyre_size' => '225/45R17',
+            // The server prices the tyre from the database by its ID
+            'tyre_id' => \App\Models\Tyre::query()->create([
+                'brand_id' => \App\Models\Brand::query()->firstOrCreate(['name' => 'Michelin'])->id,
+                'model' => 'Pilot',
+                'size_id' => \App\Models\Size::query()->firstOrCreate(['width' => 225, 'profile' => 45, 'rim' => 17], ['label' => '225/45R17'])->id,
+                'price' => 100.00,
+                'stock' => 10,
+                'status' => true,
+            ])->id,
             'tyre_quantity' => 2,
-            'tyre_unit_price' => 100.00,
         ]);
 
         $response->assertCreated()

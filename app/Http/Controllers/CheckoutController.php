@@ -9,16 +9,19 @@ use App\Models\Order;
 use App\Models\Role;
 use App\Models\Setting;
 use App\Models\Slot;
+use App\Models\Tyre;
 use App\Models\User;
 use App\Services\DeliveryChargeService;
 use App\Services\OrderConfirmationEmailService;
 use App\Services\StripeSettings;
+use App\Services\WhatsAppNotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
@@ -33,6 +36,7 @@ class CheckoutController extends Controller
     public function __construct(
         private readonly OrderConfirmationEmailService $orderConfirmationEmailService,
         private readonly DeliveryChargeService $deliveryChargeService,
+        private readonly WhatsAppNotificationService $whatsApp,
     ) {}
 
     /** GET /booking */
@@ -94,6 +98,10 @@ class CheckoutController extends Controller
             'currency' => $currency,
             'maps_location_enabled' => $mapsLocationEnabled,
             'min_fitting_date' => Carbon::tomorrow()->toDateString(),
+            // First date with a slot the customer can actually book (shown as "Fit from")
+            'next_fitting_date' => $this->nextAvailableFittingDate(),
+            // Free battery check tick box at checkout (Admin → Settings on/off)
+            'battery_check_enabled' => $this->batteryCheckEnabled(),
         ]);
     }
 
@@ -180,8 +188,6 @@ class CheckoutController extends Controller
     public function deliveryQuote(Request $request): JsonResponse
     {
         $validator = Validator::make($request->all(), [
-            'address' => 'required|string|max:1000',
-            'city' => 'required|string|max:100',
             'postcode' => 'required|string|max:20',
         ]);
 
@@ -189,14 +195,10 @@ class CheckoutController extends Controller
             return $this->jsonError('Validation failed.', null, 422, $validator->errors()->toArray());
         }
 
-        $data = $validator->validated();
+        $postcode = $validator->validated()['postcode'];
 
         try {
-            $quote = $this->deliveryChargeService->quoteForCustomerAddress(
-                $data['address'],
-                $data['city'],
-                $data['postcode'],
-            );
+            $quote = $this->deliveryChargeService->quoteForPostcode($postcode);
         } catch (\RuntimeException $e) {
             $status = $e->getCode();
             if (! is_int($status) || $status < 400 || $status > 599) {
@@ -212,17 +214,30 @@ class CheckoutController extends Controller
     /** GET /public/orders/{order} */
     public function showOrder(Order $order): JsonResponse
     {
+        $order->load('user');
         $isPaid = $this->isOrderPaid($order);
 
         return $this->jsonSuccess([
             'order' => [
-                'id' => $order->id,
-                'amount' => $order->amount,
-                'status' => $order->status,
-                'payment_provider' => $order->payment_provider,
-                'payment_status' => $order->payment_status,
-                'paid_at' => $order->paid_at?->toIso8601String(),
-                'is_paid' => $isPaid,
+                'id'                   => $order->id,
+                'order_ref'            => 'ORD-'.str_pad((string) $order->id, 4, '0', STR_PAD_LEFT),
+                'amount'               => $order->amount,
+                'status'               => $order->status,
+                'payment_provider'     => $order->payment_provider,
+                'payment_status'       => $order->payment_status,
+                'paid_at'              => $order->paid_at?->toIso8601String(),
+                'is_paid'              => $isPaid,
+                'tyre_brand'           => $order->tyre_brand,
+                'tyre_model'           => $order->tyre_model,
+                'tyre_size'            => $order->tyre_size,
+                'tyre_quantity'        => $order->tyre_quantity,
+                'items'                => $order->tyreLines(),
+                'battery_check'        => (bool) ($order->battery_check ?? false),
+                'fitting_date'         => $order->fitting_date?->format('Y-m-d'),
+                'vehicle_registration' => $order->vehicle_registration,
+                'customer_name'        => $order->user?->name,
+                'customer_email'       => $order->user?->email,
+                'customer_phone'       => $order->user?->phone,
             ],
         ]);
     }
@@ -230,6 +245,59 @@ class CheckoutController extends Controller
     /**
      * Get active slots.
      */
+    /** Whether the free battery check option is switched on in Admin → Settings. */
+    private function batteryCheckEnabled(): bool
+    {
+        return (string) Setting::query()->where('key', 'battery_check_enabled')->value('value') === '1';
+    }
+
+    /**
+     * The first date (UK time) with a fitting slot that can be booked online,
+     * using the same rules as the booking calendar: from tomorrow, up to
+     * $daysAhead days, slot active on that weekday, starting at least 24 hours
+     * from now, and not already taken by a paid booking. Null if none.
+     */
+    private function nextAvailableFittingDate(int $daysAhead = 21): ?string
+    {
+        $tz = 'Europe/London';
+        $now = Carbon::now($tz);
+
+        $slotsByDay = Slot::query()
+            ->where('status', 'active')
+            ->orderBy('start_time')
+            ->get()
+            ->groupBy(fn (Slot $s) => strtolower((string) $s->day));
+        if ($slotsByDay->isEmpty()) {
+            return null;
+        }
+
+        $from = $now->copy()->addDay()->startOfDay();
+        $to = $from->copy()->addDays($daysAhead - 1);
+
+        $taken = Order::query()
+            ->blocksFittingSlot()
+            ->whereBetween('fitting_date', [$from->toDateString(), $to->toDateString()])
+            ->get(['slot_id', 'fitting_date'])
+            ->mapWithKeys(fn (Order $o) => [$o->slot_id.'_'.$o->fitting_date?->format('Y-m-d') => true]);
+
+        for ($day = $from->copy(); $day->lte($to); $day->addDay()) {
+            $date = $day->toDateString();
+            foreach ($slotsByDay->get(strtolower($day->format('l')), collect()) as $slot) {
+                $start = Carbon::parse("{$date} {$slot->start_time}", $tz);
+                if ($now->diffInSeconds($start, false) < 24 * 60 * 60) {
+                    continue; // too soon to book online
+                }
+                if (isset($taken["{$slot->id}_{$date}"])) {
+                    continue; // already booked
+                }
+
+                return $date;
+            }
+        }
+
+        return null;
+    }
+
     public function getSlots(): JsonResponse
     {
         $slots = Slot::query()
@@ -303,14 +371,22 @@ class CheckoutController extends Controller
             'vehicle_registration' => 'nullable|string|max:50',
             'vehicle_make' => 'nullable|string|max:100',
             'vehicle_model' => 'nullable|string|max:100',
+            'vehicle_year' => 'nullable|integer|min:1990|max:'.((int) date('Y') + 1),
 
-            'tyre_brand' => 'required|string',
-            'tyre_model' => 'required|string',
-            'tyre_size' => 'required|string',
-            'tyre_quantity' => 'required|integer|min:1',
+            // Several tyre types per booking: items = [{tyre_id, quantity}, ...].
+            // A single tyre_id + tyre_quantity is still accepted (older pages).
+            'items' => 'nullable|array|min:1|max:10',
+            'items.*.tyre_id' => 'required|integer',
+            'items.*.quantity' => 'required|integer|min:1|max:20',
+            'tyre_id' => 'required_without:items|nullable|integer',
+            'tyre_brand' => 'nullable|string',
+            'tyre_model' => 'nullable|string',
+            'tyre_size' => 'nullable|string',
+            'tyre_quantity' => 'required_without:items|nullable|integer|min:1|max:20',
             'tyre_price' => 'nullable|numeric|min:0',
             'tyre_unit_price' => 'nullable|numeric|min:0',
             'include_tpms' => ['sometimes', 'boolean'],
+            'include_battery_check' => ['sometimes', 'boolean'],
         ]);
 
         if ($validator->fails()) {
@@ -327,16 +403,46 @@ class CheckoutController extends Controller
         $customerComment = trim((string) ($data['customer_comment'] ?? ''));
         $customerComment = $customerComment !== '' ? $customerComment : null;
 
-        $rawUnitPrice = $data['tyre_unit_price'] ?? $data['tyre_price'] ?? null;
-        if ($rawUnitPrice === null) {
-            return $this->jsonError('Validation failed.', null, 422, [
-                'tyre_unit_price' => ['The tyre unit price field is required.'],
-            ]);
+        // Price and tyre details always come from our own database, never from the
+        // browser — the price in the web address can be edited by the customer.
+        $requested = [];
+        foreach ($data['items'] ?? [['tyre_id' => $data['tyre_id'], 'quantity' => $data['tyre_quantity']]] as $item) {
+            $id = (int) $item['tyre_id'];
+            $requested[$id] = min(20, ($requested[$id] ?? 0) + (int) $item['quantity']); // merge repeats
         }
 
-        $unitPrice = round((float) $rawUnitPrice, 2);
-        $quantity = (int) $data['tyre_quantity'];
+        $tyres = Tyre::query()->with(['brand', 'size'])->whereIn('id', array_keys($requested))->get()->keyBy('id');
+        $lines = [];
+        foreach ($requested as $id => $qty) {
+            $tyre = $tyres->get($id);
+            if (! $tyre || ! $tyre->status || (float) $tyre->price <= 0) {
+                return $this->jsonError('This tyre is no longer available. Please choose your tyres again.', null, 422, [
+                    'tyre_id' => ['This tyre is no longer available.'],
+                ]);
+            }
+            $unit = round((float) $tyre->price, 2);
+            $lines[] = [
+                'tyre_id' => $tyre->id,
+                'tyre_brand' => $tyre->brand?->name,
+                'tyre_model' => (string) $tyre->model,
+                'tyre_size' => $tyre->size?->label,
+                'quantity' => $qty,
+                'unit_price' => $unit,
+                'line_total' => round($unit * $qty, 2),
+            ];
+        }
+
+        // The order's own single-tyre fields keep the first tyre (older screens use
+        // them); tyre_quantity is the total number of tyres across all lines.
+        $first = $lines[0];
+        $data['tyre_brand'] = $first['tyre_brand'] ?? '';
+        $data['tyre_model'] = $first['tyre_model'];
+        $data['tyre_size'] = $first['tyre_size'] ?? '';
+        $unitPrice = $first['unit_price'];
+        $quantity = array_sum(array_column($lines, 'quantity'));
         $includeTpms = $request->boolean('include_tpms');
+        // Free battery check — only if it's switched on in settings
+        $batteryCheck = $request->boolean('include_battery_check') && $this->batteryCheckEnabled();
         [
             $vatEnabled,
             $vatPercentage,
@@ -347,9 +453,7 @@ class CheckoutController extends Controller
             $currency,
         ] = $this->checkoutConfigValues();
         try {
-            $deliveryQuote = $this->deliveryChargeService->quoteForCustomerAddress(
-                $data['address'],
-                $data['city'],
+            $deliveryQuote = $this->deliveryChargeService->quoteForPostcode(
                 $data['postcode'],
             );
         } catch (\RuntimeException $e) {
@@ -365,7 +469,7 @@ class CheckoutController extends Controller
         $deliveryDistanceMiles = (float) $deliveryQuote['distance_miles'];
         $deliveryOutOfRange = (bool) $deliveryQuote['out_of_range'];
 
-        $subtotal = round($unitPrice * $quantity, 2);
+        $subtotal = round(array_sum(array_column($lines, 'line_total')), 2);
         $appliedPlatformFee = $platformFeeEnabled ? $platformFee : 0.0;
         $appliedTpmsCharge = ($tpmsChargeEnabled && $includeTpms) ? $tpmsCharge : 0.0;
         $taxBase = round($subtotal + $appliedPlatformFee + $appliedTpmsCharge + $deliveryCharge, 2);
@@ -443,7 +547,13 @@ $slotTakenByPaidOrder = Order::query()
             ]);
 
             // 2. Create Order
-            $serviceType = "Tyre Fitting: {$data['tyre_brand']} {$data['tyre_model']} ({$data['tyre_size']})";
+            $serviceType = count($lines) === 1
+                ? "Tyre Fitting: {$data['tyre_brand']} {$data['tyre_model']} ({$data['tyre_size']})"
+                : 'Tyre Fitting: '.implode(', ', array_map(
+                    fn ($l) => Order::tyreLabel($l['tyre_brand'], $l['tyre_model'], $l['tyre_size']).' x'.$l['quantity'],
+                    $lines,
+                ));
+            $serviceType = Str::limit($serviceType, 250, '…');
 
             $fittingAddressBlock = "Fitting address:\n{$data['address']}\n{$data['city']}\n{$data['postcode']}";
             $commentBlock = $customerComment !== null
@@ -473,10 +583,48 @@ $slotTakenByPaidOrder = Order::query()
                 'new_user_password_encrypted' => $isNewUser && $generatedPassword
                     ? Crypt::encryptString($generatedPassword)
                     : null,
-                'notes' => "{$commentBlock}{$fittingAddressBlock}\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
+                ...(Schema::hasColumn('orders', 'battery_check') ? ['battery_check' => $batteryCheck] : []),
+                'notes' => "{$commentBlock}{$fittingAddressBlock}\nFree battery check: ".($batteryCheck ? 'yes' : 'no')."\nSubtotal: {$subtotal}\nPlatform Fee Enabled: ".($platformFeeEnabled ? '1' : '0')."\nPlatform Fee Amount: {$appliedPlatformFee}\nTPMS Charge Enabled: ".($tpmsChargeEnabled ? '1' : '0')."\nCustomer TPMS add-on: ".($includeTpms ? 'yes' : 'no')."\nTPMS Charge Amount: {$appliedTpmsCharge}\nDelivery Distance Miles: {$deliveryDistanceMiles}\nDelivery Charge: {$deliveryCharge}\nDelivery Out Of Range: ".($deliveryOutOfRange ? 'yes' : 'no')."\nTax Base: {$taxBase}\nVAT Enabled: ".($vatEnabled ? '1' : '0')."\nVAT Percentage: {$vatPercentage}\nVAT Amount: {$vatAmount}\nCurrency: {$currency}\nTotal: {$total}",
             ]);
 
+            // One row per tyre type (skipped if the order_items table isn't there yet —
+            // the first tyre and total quantity are on the order itself)
+            if (Order::hasItemsTable()) {
+                foreach ($lines as $line) {
+                    $order->items()->create($line);
+                }
+            }
+
+            // Store vehicle_year separately — column added via migration, gracefully skipped if not yet present
+            if (isset($data['vehicle_year']) && $data['vehicle_year']) {
+                try {
+                    $order->update(['vehicle_year' => (int) $data['vehicle_year']]);
+                } catch (\Throwable) {}
+            }
+
             DB::commit();
+
+            // Auto-create or update the vehicle record from checkout details
+            if ($vehicleRegistration) {
+                try {
+                    $vehicleData = array_filter([
+                        'make'   => $data['vehicle_make'] ?? null,
+                        'model'  => $data['vehicle_model'] ?? null,
+                        'year'   => isset($data['vehicle_year']) && $data['vehicle_year'] ? (int) $data['vehicle_year'] : null,
+                        'status' => 'active',
+                    ], fn ($v) => $v !== null && $v !== '');
+
+                    \App\Models\Vehicle::updateOrCreate(
+                        ['registration' => $vehicleRegistration],
+                        array_merge($vehicleData, ['user_id' => $user->id])
+                    );
+                } catch (\Throwable) {}
+            }
+
+            if (Order::hasItemsTable()) {
+                $order->load('items');
+            }
+            $this->whatsApp->notifyNewOrder($order);
 
             return $this->jsonSuccess([
                 'order' => $order,
@@ -484,11 +632,13 @@ $slotTakenByPaidOrder = Order::query()
                     'currency' => $currency,
                     'unit_price' => $unitPrice,
                     'quantity' => $quantity,
+                    'items' => $lines,
                     'subtotal' => $subtotal,
                     'platform_fee_enabled' => $platformFeeEnabled,
                     'platform_fee' => $appliedPlatformFee,
                     'tpms_charge_enabled' => $tpmsChargeEnabled,
                     'include_tpms' => $includeTpms,
+                    'battery_check' => $batteryCheck,
                     'tpms_charge' => $appliedTpmsCharge,
                     'delivery_distance_miles' => $deliveryDistanceMiles,
                     'delivery_charge' => $deliveryCharge,
@@ -502,7 +652,11 @@ $slotTakenByPaidOrder = Order::query()
             ], 'Booking successful!', 201);
         } catch (\Exception $e) {
             DB::rollBack();
-            Log::error('Checkout failed: '.$e->getMessage());
+            Log::error('Checkout failed: '.$e->getMessage(), [
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+                'trace' => $e->getTraceAsString(),
+            ]);
 
             return $this->jsonError('Failed to process booking. Please try again.', null, 500);
         }
@@ -586,7 +740,7 @@ $slotTakenByPaidOrder = Order::query()
         } catch (\Throwable $e) {
             Log::error('Stripe checkout session creation failed: '.$e->getMessage());
 
-            return $this->jsonError('Failed to start Stripe checkout.', null, 500);
+            return $this->jsonError('Failed to start Stripe checkout: '.$e->getMessage(), null, 500);
         }
     }
 
@@ -854,6 +1008,7 @@ $slotTakenByPaidOrder = Order::query()
             ]));
 
             $this->orderConfirmationEmailService->sendOnceForPaidOrder($locked->id);
+            $this->whatsApp->notifyPaymentConfirmed($locked);
         });
     }
 }

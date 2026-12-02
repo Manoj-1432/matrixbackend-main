@@ -21,7 +21,7 @@ class OrdersController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $query = Order::with(['user:id,name,email,phone', 'slot'])
+        $query = Order::with(Order::withItemsIfAvailable(['user:id,name,email,phone,address,city,postcode', 'slot']))
             ->orderBy('created_at', 'desc');
 
         // Search by customer name / vehicle registration
@@ -34,6 +34,11 @@ class OrdersController extends Controller
                   ->orWhere('tyre_model', 'like', "%{$search}%")
                   ->orWhere('tyre_size', 'like', "%{$search}%")
                   ->orWhere('service_type', 'like', "%{$search}%")
+                  ->when(Order::hasItemsTable(), fn ($q1) => $q1->orWhereHas('items', function ($q2) use ($search) {
+                      $q2->where('tyre_brand', 'like', "%{$search}%")
+                         ->orWhere('tyre_model', 'like', "%{$search}%")
+                         ->orWhere('tyre_size', 'like', "%{$search}%");
+                  }))
                   ->orWhereHas('user', function ($q2) use ($search) {
                       $q2->where('name', 'like', "%{$search}%")
                          ->orWhere('email', 'like', "%{$search}%");
@@ -92,13 +97,125 @@ class OrdersController extends Controller
     }
 
     /**
+     * Look up vehicle details from orders by registration plate.
+     * GET /api/admin/orders/vehicle-lookup?registration=XX
+     */
+    public function vehicleLookup(Request $request): JsonResponse
+    {
+        $reg = mb_strtoupper(trim((string) ($request->query('registration', ''))));
+
+        if ($reg === '') {
+            return response()->json(['data' => null]);
+        }
+
+        $order = Order::with('user:id,name,email,phone')
+            ->where('vehicle_registration', $reg)
+            ->whereNotNull('vehicle_make')
+            ->orderByDesc('created_at')
+            ->first();
+
+        if (! $order) {
+            // Try partial / without spaces
+            $stripped = str_replace(' ', '', $reg);
+            $order = Order::with('user:id,name,email,phone')
+                ->whereRaw("REPLACE(vehicle_registration, ' ', '') = ?", [$stripped])
+                ->orderByDesc('created_at')
+                ->first();
+        }
+
+        if (! $order) {
+            return response()->json(['data' => null]);
+        }
+
+        return response()->json([
+            'data' => [
+                'registration' => $order->vehicle_registration,
+                'make'         => $order->vehicle_make,
+                'model'        => $order->vehicle_model,
+                'year'         => $order->vehicle_year,
+                'user_id'      => $order->user?->id,
+                'user_name'    => $order->user?->name,
+                'user_email'   => $order->user?->email,
+            ],
+        ]);
+    }
+
+    /**
+     * Lightweight notifications summary: pending count + recent new orders.
+     */
+    public function notifications(Request $request): JsonResponse
+    {
+        $pendingCount = Order::where('status', 'pending')->count();
+
+        $recent = Order::with(['user:id,name,email'])
+            ->where('created_at', '>=', Carbon::now()->subHours(24))
+            ->orderByDesc('created_at')
+            ->limit(10)
+            ->get()
+            ->map(fn (Order $o) => [
+                'id'         => $o->id,
+                'order_ref'  => $o->order_ref ?? 'ORD-'.str_pad((string) $o->id, 3, '0', STR_PAD_LEFT),
+                'customer'   => $o->user?->name ?? 'Guest',
+                'amount'     => (float) $o->amount,
+                'status'     => $o->status,
+                'created_at' => $o->created_at?->toIso8601String(),
+            ]);
+
+        return response()->json([
+            'data' => [
+                'pending_count' => $pendingCount,
+                'recent_orders' => $recent,
+            ],
+        ]);
+    }
+
+    /**
      * Show a single order.
      */
     public function show(int $id): JsonResponse
     {
-        $order = Order::with(['user:id,name,email,phone', 'slot'])->findOrFail($id);
+        $order = Order::with(Order::withItemsIfAvailable(['user:id,name,email,phone', 'slot']))->findOrFail($id);
 
-        return response()->json(['data' => $order]);
+        return response()->json(['data' => $this->withTyreLines($order)]);
+    }
+
+    /**
+     * Order as an array with `items` = every tyre in the order (also works
+     * for older single-tyre orders that have no item rows).
+     *
+     * @return array<string, mixed>
+     */
+    private function withTyreLines(Order $order): array
+    {
+        $data = $order->toArray();
+        $data['items'] = $order->tyreLines();
+
+        return $data;
+    }
+
+    /**
+     * When an admin edits the tyre fields of a one-tyre order, keep its item row
+     * in step. Orders with several tyre types are left as booked.
+     */
+    private function syncSingleItem(Order $order, array $validated): void
+    {
+        $tyreKeys = ['tyre_brand', 'tyre_model', 'tyre_size', 'tyre_quantity'];
+        if (! Order::hasItemsTable() || ! array_intersect($tyreKeys, array_keys($validated))) {
+            return;
+        }
+        $items = $order->items()->get();
+        if ($items->count() !== 1) {
+            return;
+        }
+        $item = $items->first();
+        $qty = max(1, (int) ($order->tyre_quantity ?? $item->quantity));
+        $item->update([
+            'tyre_brand' => $order->tyre_brand,
+            'tyre_model' => $order->tyre_model,
+            'tyre_size' => $order->tyre_size,
+            'quantity' => $qty,
+            'line_total' => round((float) $item->unit_price * $qty, 2),
+        ]);
     }
 
     /**
@@ -176,9 +293,10 @@ class OrdersController extends Controller
         }
 
         $order->update($validated);
-        $order->load(['user:id,name,email,phone', 'slot']);
+        $this->syncSingleItem($order, $validated);
+        $order->load(Order::withItemsIfAvailable(['user:id,name,email,phone', 'slot']));
 
-        return response()->json(['data' => $order]);
+        return response()->json(['data' => $this->withTyreLines($order)]);
     }
 
     /**
@@ -243,28 +361,39 @@ class OrdersController extends Controller
         $vatPercentage = isset($breakdown['vat_percentage']) ? (float) $breakdown['vat_percentage'] : 0.0;
         $total = isset($breakdown['total']) ? (float) $breakdown['total'] : $orderAmount;
 
-        // Build the line items rendered in the table.
+        // Build the line items rendered in the table — one row per tyre type.
         $lines = [];
-        $tyreDescription = trim(implode(' ', array_filter([
-            $order->tyre_brand,
-            $order->tyre_model,
-            $order->tyre_size ? "({$order->tyre_size})" : null,
-        ])));
-        if ($tyreDescription === '') {
-            $tyreDescription = $order->service_type ?: 'Tyre fitting service';
+        foreach ($order->tyreLines() as $tyreLine) {
+            $lineTotal = $tyreLine['line_total'] ?? $tyreSubtotal;
+            $lines[] = [
+                'description' => $tyreLine['label'] !== '' ? $tyreLine['label'] : ($order->service_type ?: 'Tyre fitting service'),
+                'qty' => $tyreLine['quantity'],
+                'unit_price' => $tyreLine['unit_price'] ?? round($lineTotal / max(1, $tyreLine['quantity']), 2),
+                'subtotal' => $lineTotal,
+            ];
         }
-        $lines[] = [
-            'description' => $tyreDescription,
-            'qty' => $quantity,
-            'unit_price' => $unitPrice,
-            'subtotal' => $tyreSubtotal,
-        ];
+        if ($lines === []) {
+            $lines[] = [
+                'description' => $order->service_type ?: 'Tyre fitting service',
+                'qty' => $quantity,
+                'unit_price' => $unitPrice,
+                'subtotal' => $tyreSubtotal,
+            ];
+        }
         if ($platformFee > 0) {
             $lines[] = [
                 'description' => 'Platform fee',
                 'qty' => 1,
                 'unit_price' => $platformFee,
                 'subtotal' => $platformFee,
+            ];
+        }
+        if ($order->battery_check) {
+            $lines[] = [
+                'description' => 'Free battery check',
+                'qty' => 1,
+                'unit_price' => 0.0,
+                'subtotal' => 0.0,
             ];
         }
         if ($tpmsCharge > 0) {
@@ -408,20 +537,28 @@ class OrdersController extends Controller
             return null;
         }
 
-        // Settings UI stores values like "/storage/logos/foo.png" or full URLs.
+        // Remote URL (R2, CDN) — fetch and convert to base64 data URI for DomPDF
+        if (str_starts_with($logoUrl, 'http://') || str_starts_with($logoUrl, 'https://')) {
+            try {
+                $response = \Illuminate\Support\Facades\Http::timeout(5)->get($logoUrl);
+                if ($response->successful()) {
+                    $mime = explode(';', $response->header('Content-Type') ?: 'image/png')[0];
+                    return 'data:'.$mime.';base64,'.base64_encode($response->body());
+                }
+            } catch (\Throwable) {}
+            return null;
+        }
+
         if (preg_match('~/storage/logos/([^/?#]+)$~', $logoUrl, $m) === 1) {
             $candidate = public_path('storage/logos/' . $m[1]);
-
             return file_exists($candidate) ? $candidate : null;
         }
 
         if (str_starts_with($logoUrl, '/')) {
             $candidate = public_path(ltrim($logoUrl, '/'));
-
             return file_exists($candidate) ? $candidate : null;
         }
 
-        // Remote URLs are not embeddable by DomPDF without enable_remote; fall back to text.
         return null;
     }
 

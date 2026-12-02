@@ -111,27 +111,39 @@ class OrderConfirmationEmailService
             $vatPercentage = isset($breakdown['vat_percentage']) ? (float) $breakdown['vat_percentage'] : 0.0;
             $total = isset($breakdown['total']) ? (float) $breakdown['total'] : $orderAmount;
 
+            // One invoice row per tyre type
             $lines = [];
-            $tyreDescription = trim(implode(' ', array_filter([
-                $order->tyre_brand,
-                $order->tyre_model,
-                $order->tyre_size ? "({$order->tyre_size})" : null,
-            ])));
-            if ($tyreDescription === '') {
-                $tyreDescription = $order->service_type ?: 'Tyre fitting service';
+            foreach ($order->tyreLines() as $tyreLine) {
+                $lineTotal = $tyreLine['line_total'] ?? $tyreSubtotal;
+                $lines[] = [
+                    'description' => $tyreLine['label'] !== '' ? $tyreLine['label'] : ($order->service_type ?: 'Tyre fitting service'),
+                    'qty' => $tyreLine['quantity'],
+                    'unit_price' => $tyreLine['unit_price'] ?? round($lineTotal / max(1, $tyreLine['quantity']), 2),
+                    'subtotal' => $lineTotal,
+                ];
             }
-            $lines[] = [
-                'description' => $tyreDescription,
-                'qty' => $quantity,
-                'unit_price' => $unitPrice,
-                'subtotal' => $tyreSubtotal,
-            ];
+            if ($lines === []) {
+                $lines[] = [
+                    'description' => $order->service_type ?: 'Tyre fitting service',
+                    'qty' => $quantity,
+                    'unit_price' => $unitPrice,
+                    'subtotal' => $tyreSubtotal,
+                ];
+            }
             if ($platformFee > 0) {
                 $lines[] = [
                     'description' => 'Platform fee',
                     'qty' => 1,
                     'unit_price' => $platformFee,
                     'subtotal' => $platformFee,
+                ];
+            }
+            if ($order->battery_check) {
+                $lines[] = [
+                    'description' => 'Free battery check',
+                    'qty' => 1,
+                    'unit_price' => 0.0,
+                    'subtotal' => 0.0,
                 ];
             }
             if ($tpmsCharge > 0) {
@@ -252,15 +264,28 @@ class OrderConfirmationEmailService
             return null;
         }
 
+        // Remote URL (R2, CDN, etc.) — fetch and convert to base64 data URI for DomPDF
+        if (str_starts_with($logoUrl, 'http://') || str_starts_with($logoUrl, 'https://')) {
+            try {
+                $response = \Illuminate\Support\Facades\Http::timeout(5)->get($logoUrl);
+                if ($response->successful()) {
+                    $mime = $response->header('Content-Type') ?: 'image/png';
+                    $mime = explode(';', $mime)[0];
+                    return 'data:'.$mime.';base64,'.base64_encode($response->body());
+                }
+            } catch (\Throwable) {
+                // Fall through to null
+            }
+            return null;
+        }
+
         if (preg_match('~/storage/logos/([^/?#]+)$~', $logoUrl, $m) === 1) {
             $candidate = public_path('storage/logos/'.$m[1]);
-
             return file_exists($candidate) ? $candidate : null;
         }
 
         if (str_starts_with($logoUrl, '/')) {
             $candidate = public_path(ltrim($logoUrl, '/'));
-
             return file_exists($candidate) ? $candidate : null;
         }
 

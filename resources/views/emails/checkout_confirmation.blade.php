@@ -17,7 +17,12 @@
     <li>Payment Status: {{ ucfirst((string) $order->payment_status) }}</li>
     <li>Total: {{ number_format((float) $order->amount, 2) }}</li>
     <li>Service: {{ $order->service_type }}</li>
-    <li>Tyre: {{ $order->tyre_brand }} {{ $order->tyre_model }} ({{ $order->tyre_size }}) x {{ $order->tyre_quantity }}</li>
+    @foreach($order->tyreLines() as $line)
+        <li>Tyre: {{ $line['label'] }} x {{ $line['quantity'] }}</li>
+    @endforeach
+    @if($order->battery_check)
+        <li>Free battery check: included</li>
+    @endif
     @if(!empty($order->vehicle_registration))
         <li>Vehicle Registration: {{ $order->vehicle_registration }}</li>
     @endif
